@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score, average_precision_score, f1_score, brier_score_loss
 
 from nosql_etl import generate_global_land_h3_grid, h3_to_latlon
@@ -22,7 +22,7 @@ from fire_hybrid_space import (
 )
 
 # ==============================================================================
-# 1. БАЗОВЫЙ PYTORCH MLP (ИСХОДНАЯ МОДЕЛЬ ИЗ РЕПОЗИТОРИЯ ДЛЯ СРАВНЕНИЯ)
+# 1. БАЗОВЫЙ PYTORCH MLP (ИСХОДНАЯ МОДЕЛЬ ДЛЯ СРАВНЕНИЯ)
 # ==============================================================================
 class BaselineFireMLP(nn.Module):
     def __init__(self, input_dim: int):
@@ -44,15 +44,13 @@ class BaselineFireMLP(nn.Module):
 # ==============================================================================
 # 2. ПОСТРОЕНИЕ ПЛАНЕТАРНОГО ПРОСТРАНСТВЕННО-ВРЕМЕННОГО ДАТАСЕТА (GLOBAL H3 RES=3)
 # ==============================================================================
-def build_global_planet_dataset(n_snapshots: int = 14, seq_len: int = 14, h3_res: int = 3, seed: int = 42):
+def build_global_planet_dataset(n_snapshots: int = 12, seq_len: int = 14, h3_res: int = 3, seed: int = 42):
     """
     Генерирует глобальные пространственно-временные срезы по всем материкам планеты
-    на стратифицированной опорной сетке H3 (экономия ОЗУ для Streamlit Cloud)
-    с учётом широтной зональности, сезонов полушарий, розы ветров и скачков.
+    на опорной сетке H3 с учётом широтной зональности, сезонов полушарий и розы ветров.
     """
     np.random.seed(seed)
     full_grid = generate_global_land_h3_grid(h3_res=h3_res)
-    # Берём каждый 3-й узел для обучения весов (на карте в app.py отображается 100% сетки)
     h3_list = full_grid[::3]
     N = len(h3_list)
     coords = np.array([h3_to_latlon(h) for h in h3_list], dtype=np.float32)
@@ -142,11 +140,11 @@ def train_and_benchmark():
     device = torch.device("cpu")
 
     print("1. Построение планетарного графа суши Земли Uber H3 (res=3)...")
-    data = build_global_planet_dataset(n_snapshots=14, seq_len=14, h3_res=3, seed=42)
+    data = build_global_planet_dataset(n_snapshots=12, seq_len=14, h3_res=3, seed=42)
     X_all, Y_all, Adj_all, Lap_all = data["X"], data["Y"], data["Adj"], data["Lap"]
     S, N, T, F_dim = X_all.shape
 
-    tr_end = max(int(S * 0.70), 8)
+    tr_end = max(int(S * 0.65), 7)
     val_end = max(int(S * 0.85), tr_end + 2)
 
     scaler = StandardScaler()
@@ -159,7 +157,7 @@ def train_and_benchmark():
     optimizer = optim.AdamW(nn_model.parameters(), lr=3.5e-3, weight_decay=1e-4)
     bce_fn = nn.BCEWithLogitsLoss()
 
-    for epoch in range(14):
+    for epoch in range(12):
         nn_model.train()
         perm = np.random.permutation(tr_end)
         for s_idx in perm:
@@ -222,7 +220,7 @@ def train_and_benchmark():
     empirical_cov = float(np.mean(np.concatenate(cov_l)) * 100.0)
     mean_alpha = float(np.mean(np.concatenate(alpha_l)))
 
-    # 6. Табличные модели сравнения (Нестеров, PyTorch MLP, Random Forest, GBDT)
+    # 6. Модели сравнения (Нестеров, PyTorch MLP, Gradient Boosting)
     X_tab_tr = X_scaled[:tr_end, :, -1, :].reshape(-1, F_dim)
     y_tab_tr = Y_all[:tr_end].reshape(-1)
     X_tab_te = X_scaled[val_end:, :, -1, :].reshape(-1, F_dim)
@@ -244,11 +242,7 @@ def train_and_benchmark():
     with torch.no_grad():
         p_mlp = torch.sigmoid(mlp(torch.tensor(X_tab_te))).numpy()
 
-    rf = RandomForestClassifier(n_estimators=50, max_depth=8, random_state=42)
-    rf.fit(X_tab_tr, y_tab_tr)
-    p_rf = rf.predict_proba(X_tab_te)[:, 1]
-
-    gbdt = HistGradientBoostingClassifier(max_iter=60, max_depth=6, random_state=42)
+    gbdt = HistGradientBoostingClassifier(max_iter=50, max_depth=5, random_state=42)
     gbdt.fit(X_tab_tr, y_tab_tr)
     p_gbdt = gbdt.predict_proba(X_tab_te)[:, 1]
 
@@ -256,7 +250,6 @@ def train_and_benchmark():
     benchmark_rows = [
         evaluate_model_metrics("Индекс Нестерова (Физический бейзлайн)", y_test, p_nesterov),
         evaluate_model_metrics("PyTorch MLP (Базовая версия v1.0)", y_test, p_mlp),
-        evaluate_model_metrics("Random Forest", y_test, p_rf),
         evaluate_model_metrics("Gradient Boosting (GBDT)", y_test, p_gbdt),
         evaluate_model_metrics("Символьный СДУ (Изолированный)", y_test, p_sde_test),
         evaluate_model_metrics("H3-Neural SDE (Изолированный)", y_test, p_dl_test),
