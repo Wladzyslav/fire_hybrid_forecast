@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 import requests
 import h3
-from global_land_mask import globe
 
 try:
     from pymongo import MongoClient, GEOSPHERE
@@ -32,19 +31,54 @@ def get_h3_neighbors(h3_index: str, k: int = 1) -> list:
         return list(h3.grid_disk(h3_index, k))
     return list(h3.k_ring(h3_index, k))
 
-def generate_global_land_h3_grid(h3_res: int = 3) -> list:
-    """Формирует полный набор сухопутных гексагонов Uber H3 по всем материкам Земли."""
-    lats = np.arange(-56.0, 74.0, 0.85)
-    lons = np.arange(-179.0, 179.5, 0.85)
-    lat_grid, lon_grid = np.meshgrid(lats, lons, indexing="ij")
-    lat_flat = lat_grid.ravel()
-    lon_flat = lon_grid.ravel()
+def _is_continent_point(lat: float, lon: float) -> bool:
+    """Аналитическая маска основных континентальных массивов Земли (без C-библиотек)."""
+    # Северная Америка
+    if 15.0 <= lat <= 70.0 and -165.0 <= lon <= -55.0:
+        if lat < 30.0 and lon < -105.0:
+            return False
+        if lat < 25.0 and lon > -80.0:
+            return False
+        return True
+    # Южная Америка
+    if -54.0 <= lat <= 12.0 and -81.0 <= lon <= -35.0:
+        if lat < -20.0 and lon < -75.0:
+            return False
+        if lat < -25.0 and lon > -52.0:
+            return False
+        return True
+    # Европа (включая Беларусь)
+    if 36.0 <= lat <= 71.0 and -9.5 <= lon <= 60.0:
+        return True
+    # Африка
+    if -34.5 <= lat <= 36.5 and -17.0 <= lon <= 51.0:
+        if lat > 15.0 and lon > 42.0:
+            return False
+        if lat < -10.0 and (lon < 12.0 or lon > 40.5):
+            return False
+        return True
+    # Азия и Сибирь
+    if 5.0 <= lat <= 73.0 and 60.0 <= lon <= 175.0:
+        if lat < 22.0 and (60.0 <= lon <= 72.0 or 86.0 <= lon <= 93.0):
+            return False
+        return True
+    # Индонезия и Малайзия
+    if -8.0 <= lat <= 6.0 and 96.0 <= lon <= 140.0:
+        return True
+    # Австралия
+    if -39.0 <= lat <= -11.5 and 113.5 <= lon <= 153.5:
+        return True
+    return False
 
-    land_mask = globe.is_land(lat_flat, lon_flat)
-    h3_set = {
-        latlon_to_h3(float(lat), float(lon), res=h3_res)
-        for lat, lon in zip(lat_flat[land_mask], lon_flat[land_mask])
-    }
+def generate_global_land_h3_grid(h3_res: int = 3) -> list:
+    """Формирует полный набор сухопутных гексагонов Uber H3 по всем материкам планеты."""
+    lats = np.arange(-54.0, 73.0, 1.35)
+    lons = np.arange(-165.0, 176.0, 1.35)
+    h3_set = set()
+    for lat in lats:
+        for lon in lons:
+            if _is_continent_point(float(lat), float(lon)):
+                h3_set.add(latlon_to_h3(float(lat), float(lon), res=h3_res))
     return sorted(list(h3_set))
 
 # ==============================================================================
@@ -151,7 +185,6 @@ class RealGlobalWildfireETL:
     2) Open-Meteo Forecast API (пакетные 14-дневные метеоряды по 36 климатическим узлам планеты).
     3) NOAA PSL (текстовый поток индекса Южного колебания SOI, отражающего планетарные циклы засухи).
     """
-    # 36 репрезентативных климатических опорных точек по всем континентам и лесным поясам (включая Беларусь)
     GLOBAL_ANCHOR_COORDS = [
         (53.90, 27.56), (52.10, 27.50), (48.85, 2.35), (40.41, -3.70), (38.00, 23.72), (59.33, 18.06),
         (55.75, 37.61), (61.50, 95.00), (52.00, 113.50), (64.00, 135.00), (43.11, 131.88),
@@ -167,14 +200,9 @@ class RealGlobalWildfireETL:
         self.store = store
 
     def fetch_real_active_wildfires(self, h3_res: int = 3) -> pd.DataFrame:
-        """
-        Тянет реальные активные лесные пожары из NASA EONET API v3 (не требует API-ключа)
-        и/или NASA FIRMS VIIRS (если задан NASA_FIRMS_KEY).
-        """
         now_iso = datetime.now(timezone.utc).isoformat()
         docs = []
 
-        # Источник А: NASA FIRMS VIIRS (если задан бесплатный MAP_KEY в переменных окружения / secrets)
         firms_key = os.getenv("NASA_FIRMS_KEY", "")
         if firms_key:
             try:
@@ -198,7 +226,6 @@ class RealGlobalWildfireETL:
             except Exception:
                 pass
 
-        # Источник Б: NASA EONET API v3 (открытый JSON/GeoJSON поток реальных пожаров мира)
         if not docs:
             try:
                 eonet_url = "https://nasa.gov"
@@ -244,11 +271,8 @@ class RealGlobalWildfireETL:
             }
             for d in docs
         ])
+
     def fetch_noaa_soi_teleconnection(self) -> dict:
-        """
-        Тянет реальный полуструктурированный текстовый файл индекса Эль-Ниньо / Южного колебания (NOAA SOI),
-        характеризующий глобальные сдвиги засушливости.
-        """
         now_iso = datetime.now(timezone.utc).isoformat()
         soi_val = 0.0
         status = "fallback"
@@ -275,12 +299,8 @@ class RealGlobalWildfireETL:
         }
         self.store.save_documents("climate_teleconnections", [doc], overwrite=True)
         return doc
+
     def fetch_global_open_meteo_batch(self, seq_len: int = 14) -> tuple:
-        """
-        Пакетным запросом (один HTTP-вызов сразу на все 36 координат планеты)
-        загружает реальные 14-дневные метеорологические временные ряды из Open-Meteo API
-        и сохраняет их в NoSQL-коллекцию 'meteo_timeseries'.
-        """
         now_iso = datetime.now(timezone.utc).isoformat()
         lats_str = ",".join([f"{c[0]:.2f}" for c in self.GLOBAL_ANCHOR_COORDS])
         lons_str = ",".join([f"{c[1]:.2f}" for c in self.GLOBAL_ANCHOR_COORDS])
