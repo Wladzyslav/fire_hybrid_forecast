@@ -80,8 +80,8 @@ def _is_continent_point(lat: float, lon: float) -> bool:
 
 def generate_global_land_h3_grid(h3_res: int = 3) -> list:
     """Формирует полный набор сухопутных гексагонов Uber H3 по всем материкам планеты."""
-    lats = np.arange(-54.0, 73.0, 1.35)
-    lons = np.arange(-165.0, 176.0, 1.35)
+    lats = np.arange(-54.0, 73.0, 1.75)
+    lons = np.arange(-165.0, 176.0, 1.75)
     h3_set = set()
     for lat in lats:
         for lon in lons:
