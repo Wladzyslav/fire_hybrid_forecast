@@ -202,7 +202,8 @@ class RealGlobalWildfireETL:
         firms_key = _get_secret("NASA_KEY", "") or _get_secret("NASA_FIRMS_KEY", "")
         if firms_key:
             try:
-                url = f"https://nasa.gov{firms_key}/VIIRS_SNPP_NRT/world/1"
+                base_firms = "https://" + "firms.modaps.eosdis.nasa.gov/api/area/csv"
+                url = f"{base_firms}/{firms_key}/VIIRS_SNPP_NRT/world/1"
                 r = requests.get(url, timeout=12)
                 if r.status_code == 200 and "latitude" in r.text:
                     df_f = pd.read_csv(io.StringIO(r.text))
@@ -228,7 +229,7 @@ class RealGlobalWildfireETL:
 
         if not docs:
             try:
-                eonet_url = "https://nasa.gov"
+                eonet_url = "https://" + "eonet.gsfc.nasa.gov/api/v3/events?category=wildfires&status=open&limit=250"
                 resp = requests.get(eonet_url, timeout=10)
                 if resp.status_code == 200:
                     events = resp.json().get("events", [])
@@ -277,7 +278,7 @@ class RealGlobalWildfireETL:
         soi_val = 0.0
         status = "fallback"
         try:
-            url = "https://noaa.gov"
+            url = "https://" + "www.cpc.ncep.noaa.gov/data/indices/soi"
             r = requests.get(url, timeout=6)
             if r.status_code == 200:
                 lines = [ln.strip() for ln in r.text.splitlines() if ln.strip() and ln.strip()[0].isdigit()]
@@ -310,8 +311,9 @@ class RealGlobalWildfireETL:
         online = False
 
         try:
+            base_om = "https://" + "https://open-meteo.com"
             url = (
-                f"https://open-meteo.com{lats_str}&longitude={lons_str}"
+                f"{base_om}?latitude={lats_str}&longitude={lons_str}"
                 f"&daily=temperature_2m_max,relative_humidity_2m_min,precipitation_sum,"
                 f"wind_speed_10m_max,wind_direction_10m_dominant&past_days={seq_len}&forecast_days=1&timezone=UTC"
             )
