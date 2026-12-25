@@ -88,7 +88,6 @@ def generate_global_land_h3_grid(h3_res: int = 3) -> list:
             if _is_continent_point(float(lat), float(lon)):
                 h3_set.add(latlon_to_h3(float(lat), float(lon), res=h3_res))
     return sorted(list(h3_set))
-
 # ==============================================================================
 # 2. УНИВЕРСАЛЬНОЕ NOSQL-ХРАНИЛИЩЕ (MONGODB ATLAS + JSON DOCUMENT STORE)
 # ==============================================================================
@@ -200,7 +199,6 @@ class RealGlobalWildfireETL:
         now_iso = datetime.now(timezone.utc).isoformat()
         docs = []
 
-        # Поддерживаем оба названия секрета: NASA_KEY и NASA_FIRMS_KEY
         firms_key = _get_secret("NASA_KEY", "") or _get_secret("NASA_FIRMS_KEY", "")
         if firms_key:
             try:
@@ -208,7 +206,6 @@ class RealGlobalWildfireETL:
                 r = requests.get(url, timeout=12)
                 if r.status_code == 200 and "latitude" in r.text:
                     df_f = pd.read_csv(io.StringIO(r.text))
-                    # Фильтруем достоверные тепловые аномалии с высокой радиационной мощностью (FRP)
                     if "frp" in df_f.columns:
                         df_f = df_f.sort_values("frp", ascending=False)
                     df_f = df_f.head(800)
@@ -229,7 +226,6 @@ class RealGlobalWildfireETL:
             except Exception:
                 pass
 
-        # Резервный открытый поток NASA EONET API v3
         if not docs:
             try:
                 eonet_url = "https://nasa.gov"
