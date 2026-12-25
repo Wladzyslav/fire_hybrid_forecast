@@ -8,10 +8,25 @@ import requests
 import h3
 
 try:
+    import streamlit as st
+    STREAMLIT_AVAILABLE = True
+except ImportError:
+    STREAMLIT_AVAILABLE = False
+
+try:
     from pymongo import MongoClient, GEOSPHERE
     PYMONGO_AVAILABLE = True
 except ImportError:
     PYMONGO_AVAILABLE = False
+
+def _get_secret(key: str, default: str = "") -> str:
+    val = os.getenv(key, "")
+    if not val and STREAMLIT_AVAILABLE:
+        try:
+            val = st.secrets.get(key, "")
+        except Exception:
+            val = ""
+    return val or default
 
 # ==============================================================================
 # 1. СОВМЕСТИМОСТЬ С UBER H3 (v3 и v4+) И ГЕНЕРАЦИЯ ГЛОБАЛЬНОЙ СЕТКИ СУШИ
@@ -32,40 +47,33 @@ def get_h3_neighbors(h3_index: str, k: int = 1) -> list:
     return list(h3.k_ring(h3_index, k))
 
 def _is_continent_point(lat: float, lon: float) -> bool:
-    """Аналитическая маска основных континентальных массивов Земли (без C-библиотек)."""
-    # Северная Америка
+    """Аналитическая маска основных континентальных массивов Земли."""
     if 15.0 <= lat <= 70.0 and -165.0 <= lon <= -55.0:
         if lat < 30.0 and lon < -105.0:
             return False
         if lat < 25.0 and lon > -80.0:
             return False
         return True
-    # Южная Америка
     if -54.0 <= lat <= 12.0 and -81.0 <= lon <= -35.0:
         if lat < -20.0 and lon < -75.0:
             return False
         if lat < -25.0 and lon > -52.0:
             return False
         return True
-    # Европа (включая Беларусь)
     if 36.0 <= lat <= 71.0 and -9.5 <= lon <= 60.0:
         return True
-    # Африка
     if -34.5 <= lat <= 36.5 and -17.0 <= lon <= 51.0:
         if lat > 15.0 and lon > 42.0:
             return False
         if lat < -10.0 and (lon < 12.0 or lon > 40.5):
             return False
         return True
-    # Азия и Сибирь
     if 5.0 <= lat <= 73.0 and 60.0 <= lon <= 175.0:
         if lat < 22.0 and (60.0 <= lon <= 72.0 or 86.0 <= lon <= 93.0):
             return False
         return True
-    # Индонезия и Малайзия
     if -8.0 <= lat <= 6.0 and 96.0 <= lon <= 140.0:
         return True
-    # Австралия
     if -39.0 <= lat <= -11.5 and 113.5 <= lon <= 153.5:
         return True
     return False
@@ -82,24 +90,19 @@ def generate_global_land_h3_grid(h3_res: int = 3) -> list:
     return sorted(list(h3_set))
 
 # ==============================================================================
-# 2. УНИВЕРСАЛЬНОЕ NOSQL-ХРАНИЛИЩЕ РАЗНОСТРУКТУРНЫХ ДАННЫХ
+# 2. УНИВЕРСАЛЬНОЕ NOSQL-ХРАНИЛИЩЕ (MONGODB ATLAS + JSON DOCUMENT STORE)
 # ==============================================================================
 class HeterogeneousNoSQLStore:
-    """
-    Хранилище разнородных данных (NoSQL):
-    - Если задан MONGO_URI -> подключается к реальному кластеру MongoDB с геоиндексами 2dsphere.
-    - Иначе -> использует локальный документно-ориентированный NoSQL-движок (JSON Document Store).
-    """
     COLLECTIONS = {
         "meteo_timeseries": "Вложенные 14-дневные временные ряды метеопараметров (Open-Meteo JSON)",
-        "active_wildfires_geojson": "Геопространственные объекты GeoJSON реальных пожаров (NASA EONET / FIRMS)",
+        "active_wildfires_geojson": "Геопространственные объекты GeoJSON реальных пожаров (NASA FIRMS VIIRS / EONET)",
         "climate_teleconnections": "Полуструктурированные планетарные индексы засухи (NOAA SOI)",
         "hybrid_risk_predictions": "Выходные прогнозы гибридной модели с интервалами и весами α(t)",
         "etl_pipeline_logs": "Журналы синхронизации и контроля качества разнородных источников",
     }
 
     def __init__(self, mongo_uri: str = None, db_name: str = "wildfire_hybrid_nosql", local_dir: str = "nosql_data"):
-        self.mongo_uri = mongo_uri or os.getenv("MONGO_URI", "")
+        self.mongo_uri = mongo_uri or _get_secret("MONGO_URI", "")
         self.db_name = db_name
         self.local_dir = local_dir
         self.db = None
@@ -107,12 +110,12 @@ class HeterogeneousNoSQLStore:
 
         if self.mongo_uri and PYMONGO_AVAILABLE:
             try:
-                client = MongoClient(self.mongo_uri, serverSelectionTimeoutMS=3000)
+                client = MongoClient(self.mongo_uri, serverSelectionTimeoutMS=4000)
                 client.admin.command("ping")
                 self.db = client[self.db_name]
                 self.db["active_wildfires_geojson"].create_index([("geometry", GEOSPHERE)])
                 self.db["hybrid_risk_predictions"].create_index([("geometry", GEOSPHERE)])
-                self.backend_name = f"MongoDB Atlas / Server ({self.db_name})"
+                self.backend_name = f"MongoDB Atlas ({self.db_name})"
             except Exception:
                 self.db = None
 
@@ -179,12 +182,6 @@ class HeterogeneousNoSQLStore:
 # 3. ETL-КОНВЕЙЕР СБОРА РЕАЛЬНЫХ РАЗНОРОДНЫХ ДАННЫХ С ПЛАНЕТЫ
 # ==============================================================================
 class RealGlobalWildfireETL:
-    """
-    Собирает реальные разноструктурные данные из открытых мировых источников:
-    1) NASA EONET API v3 (активные лесные пожары мира в формате GeoJSON) + опционально NASA FIRMS CSV.
-    2) Open-Meteo Forecast API (пакетные 14-дневные метеоряды по 36 климатическим узлам планеты).
-    3) NOAA PSL (текстовый поток индекса Южного колебания SOI, отражающего планетарные циклы засухи).
-    """
     GLOBAL_ANCHOR_COORDS = [
         (53.90, 27.56), (52.10, 27.50), (48.85, 2.35), (40.41, -3.70), (38.00, 23.72), (59.33, 18.06),
         (55.75, 37.61), (61.50, 95.00), (52.00, 113.50), (64.00, 135.00), (43.11, 131.88),
@@ -203,21 +200,27 @@ class RealGlobalWildfireETL:
         now_iso = datetime.now(timezone.utc).isoformat()
         docs = []
 
-        firms_key = os.getenv("NASA_FIRMS_KEY", "")
+        # Поддерживаем оба названия секрета: NASA_KEY и NASA_FIRMS_KEY
+        firms_key = _get_secret("NASA_KEY", "") or _get_secret("NASA_FIRMS_KEY", "")
         if firms_key:
             try:
                 url = f"https://nasa.gov{firms_key}/VIIRS_SNPP_NRT/world/1"
-                r = requests.get(url, timeout=10)
+                r = requests.get(url, timeout=12)
                 if r.status_code == 200 and "latitude" in r.text:
-                    df_f = pd.read_csv(io.StringIO(r.text)).head(600)
+                    df_f = pd.read_csv(io.StringIO(r.text))
+                    # Фильтруем достоверные тепловые аномалии с высокой радиационной мощностью (FRP)
+                    if "frp" in df_f.columns:
+                        df_f = df_f.sort_values("frp", ascending=False)
+                    df_f = df_f.head(800)
                     for _, row in df_f.iterrows():
                         lat, lon = float(row["latitude"]), float(row["longitude"])
                         docs.append({
-                            "source": "NASA_FIRMS_VIIRS_NRT",
+                            "source": "NASA_FIRMS_VIIRS_SNPP_NRT",
                             "ingested_at": now_iso,
                             "h3_index": latlon_to_h3(lat, lon, res=h3_res),
                             "geometry": {"type": "Point", "coordinates": [lon, lat]},
                             "attributes": {
+                                "acq_date": str(row.get("acq_date", "")),
                                 "brightness_k": float(row.get("bright_ti4", 330.0)),
                                 "frp_mw": float(row.get("frp", 15.0)),
                                 "confidence": str(row.get("confidence", "nominal")),
@@ -226,6 +229,7 @@ class RealGlobalWildfireETL:
             except Exception:
                 pass
 
+        # Резервный открытый поток NASA EONET API v3
         if not docs:
             try:
                 eonet_url = "https://nasa.gov"
@@ -250,7 +254,7 @@ class RealGlobalWildfireETL:
                                 "geometry": {"type": "Point", "coordinates": [lon, lat]},
                                 "attributes": {
                                     "event_date": latest_g.get("date", now_iso),
-                                    "magnitude": float(mag_val) if mag_val is not None else 25.0,
+                                    "frp_mw": float(mag_val) if mag_val is not None else 25.0,
                                     "confidence": "verified_satellite",
                                 }
                             })
@@ -267,7 +271,7 @@ class RealGlobalWildfireETL:
                 "lon": d["geometry"]["coordinates"][0],
                 "h3_index": d["h3_index"],
                 "title": d.get("title", d["source"]),
-                "frp_mw": d["attributes"].get("frp_mw", d["attributes"].get("magnitude", 20.0)),
+                "frp_mw": d["attributes"].get("frp_mw", 20.0),
             }
             for d in docs
         ])
