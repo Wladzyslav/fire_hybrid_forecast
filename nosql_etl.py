@@ -311,7 +311,7 @@ class RealGlobalWildfireETL:
         online = False
 
         try:
-            base_om = "https://" + "https://open-meteo.com"
+            base_om = "https://open-meteo.com"
             url = (
                 f"{base_om}?latitude={lats_str}&longitude={lons_str}"
                 f"&daily=temperature_2m_max,relative_humidity_2m_min,precipitation_sum,"
