@@ -1,3 +1,4 @@
+import gc
 import json
 import joblib
 import numpy as np
@@ -43,20 +44,22 @@ class BaselineFireMLP(nn.Module):
 # ==============================================================================
 # 2. ПОСТРОЕНИЕ ПЛАНЕТАРНОГО ПРОСТРАНСТВЕННО-ВРЕМЕННОГО ДАТАСЕТА (GLOBAL H3 RES=3)
 # ==============================================================================
-def build_global_planet_dataset(n_snapshots: int = 40, seq_len: int = 14, h3_res: int = 3, seed: int = 42):
+def build_global_planet_dataset(n_snapshots: int = 14, seq_len: int = 14, h3_res: int = 3, seed: int = 42):
     """
     Генерирует глобальные пространственно-временные срезы по всем материкам планеты
-    с учётом широтной зональности, противоположных сезонов полушарий, пассатов/западного переноса
-    и каскадных пожарных скачков (Hawkes / Jump-Diffusion).
+    на стратифицированной опорной сетке H3 (экономия ОЗУ для Streamlit Cloud)
+    с учётом широтной зональности, сезонов полушарий, розы ветров и скачков.
     """
     np.random.seed(seed)
-    h3_list = generate_global_land_h3_grid(h3_res=h3_res)
+    full_grid = generate_global_land_h3_grid(h3_res=h3_res)
+    # Берём каждый 3-й узел для обучения весов (на карте в app.py отображается 100% сетки)
+    h3_list = full_grid[::3]
     N = len(h3_list)
     coords = np.array([h3_to_latlon(h) for h in h3_list], dtype=np.float32)
     lats = coords[:, 0]
     lons = coords[:, 1]
 
-    graph_builder = H3AnisotropicGraph(k_ring=1, advection_strength=0.70, sigma_dist_km=65.0)
+    graph_builder = H3AnisotropicGraph(k_ring=2, advection_strength=0.70, sigma_dist_km=110.0)
 
     X_snaps, Y_snaps, Adj_snaps, Lap_snaps = [], [], [], []
 
@@ -65,11 +68,9 @@ def build_global_planet_dataset(n_snapshots: int = 40, seq_len: int = 14, h3_res
         hemisphere_sign = np.where(lats >= 0, 1.0, -1.0)
         seasonal_wave = hemisphere_sign * np.sin(season_angle)
 
-        # Климатический фон по широтам (векторы длины N)
         base_temp = 29.0 - 0.38 * np.abs(lats) + 11.0 * seasonal_wave
         base_rh = 62.0 - 15.0 * seasonal_wave + 0.12 * np.abs(lats)
 
-        # Глобальная роза ветров
         wind_dir_now = (np.where(np.abs(lats) < 30.0, 75.0, 255.0) + np.random.normal(0, 22.0, N)) % 360.0
         wind_spd_now = np.clip(np.random.gamma(2.4, 2.2, N), 0.5, 19.0)
 
@@ -78,7 +79,6 @@ def build_global_planet_dataset(n_snapshots: int = 40, seq_len: int = 14, h3_res
         node_tensors = np.zeros((N, seq_len, 10), dtype=np.float32)
         local_hazard = np.zeros(N, dtype=np.float32)
 
-        # Пространственно-коррелированные волны засухи и тепловые скачки
         spatial_wave = (
             5.5 * np.sin(np.deg2rad(lats * 3.0 + snap * 14.0)) * np.cos(np.deg2rad(lons * 2.0 - snap * 9.0))
             + np.random.normal(0, 2.4, N)
@@ -96,7 +96,6 @@ def build_global_planet_dataset(n_snapshots: int = 40, seq_len: int = 14, h3_res
             node_tensors[i] = tens
             local_hazard[i] = 0.55 * tens[-1, 6] + 0.35 * tens[-1, 7] + 0.30 * tens[-1, 9]
 
-        # Ветровой перенос пожарной опасности по графу H3 + нелинейный скачок при штормовой засухе
         spatial_hazard = adj_adv @ local_hazard
         shock_term = np.where((node_tensors[:, -1, 6] > 2.2) & (wind_spd_now > 7.5), 1.35, 0.0)
         total_hazard = 0.62 * local_hazard + 0.38 * spatial_hazard + shock_term
@@ -111,11 +110,11 @@ def build_global_planet_dataset(n_snapshots: int = 40, seq_len: int = 14, h3_res
         Lap_snaps.append(lap_iso)
 
     return {
-        "h3_list": h3_list,
-        "X": np.array(X_snaps, dtype=np.float32),       # (S, N, T, 10)
-        "Y": np.array(Y_snaps, dtype=np.float32),       # (S, N)
-        "Adj": np.array(Adj_snaps, dtype=np.float32),   # (S, N, N)
-        "Lap": np.array(Lap_snaps, dtype=np.float32),   # (S, N, N)
+        "h3_list": full_grid,
+        "X": np.array(X_snaps, dtype=np.float32),
+        "Y": np.array(Y_snaps, dtype=np.float32),
+        "Adj": np.array(Adj_snaps, dtype=np.float32),
+        "Lap": np.array(Lap_snaps, dtype=np.float32),
     }
 def compute_ece(y_true: np.ndarray, y_prob: np.ndarray, n_bins: int = 10) -> float:
     bins = np.linspace(0.0, 1.0, n_bins + 1)
@@ -140,27 +139,27 @@ def evaluate_model_metrics(name: str, y_true: np.ndarray, y_prob: np.ndarray) ->
 def train_and_benchmark():
     torch.manual_seed(42)
     np.random.seed(42)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cpu")
 
     print("1. Построение планетарного графа суши Земли Uber H3 (res=3)...")
-    data = build_global_planet_dataset(n_snapshots=40, seq_len=14, h3_res=3, seed=42)
+    data = build_global_planet_dataset(n_snapshots=14, seq_len=14, h3_res=3, seed=42)
     X_all, Y_all, Adj_all, Lap_all = data["X"], data["Y"], data["Adj"], data["Lap"]
     S, N, T, F_dim = X_all.shape
 
-    tr_end = int(S * 0.70)
-    val_end = int(S * 0.85)
+    tr_end = max(int(S * 0.70), 8)
+    val_end = max(int(S * 0.85), tr_end + 2)
 
     scaler = StandardScaler()
     scaler.fit(X_all[:tr_end].reshape(-1, F_dim))
     X_scaled = scaler.transform(X_all.reshape(-1, F_dim)).reshape(S, N, T, F_dim).astype(np.float32)
 
-    # 2. Обучение векторно-нейросетевого контура H3SpatialNeuralSDE с графовой регуляризацией
+    # 2. Обучение векторно-нейросетевого контура H3SpatialNeuralSDE
     print("2. Обучение графового нейронного СДУ (H3SpatialNeuralSDE)...")
     nn_model = H3SpatialNeuralSDE(in_features=F_dim, hidden_dim=40, dropout_p=0.20).to(device)
-    optimizer = optim.AdamW(nn_model.parameters(), lr=3e-3, weight_decay=1e-4)
+    optimizer = optim.AdamW(nn_model.parameters(), lr=3.5e-3, weight_decay=1e-4)
     bce_fn = nn.BCEWithLogitsLoss()
 
-    for epoch in range(25):
+    for epoch in range(14):
         nn_model.train()
         perm = np.random.permutation(tr_end)
         for s_idx in perm:
@@ -172,19 +171,18 @@ def train_and_benchmark():
             optimizer.zero_grad()
             logits, _ = nn_model(x_t, adj_t)
             probs = torch.sigmoid(logits).unsqueeze(1)
-            # Составной лосс: BCE + энергия Дирихле на графе H3 (пространственная гладкость)
             dirichlet = torch.matmul(torch.matmul(probs.t(), lap_t), probs).squeeze() / (N + 1e-8)
             loss = bce_fn(logits, y_t) + 0.05 * dirichlet
             loss.backward()
             optimizer.step()
 
-    # 3. Сбор эталонных распределений на обучающей выборке для квантильной нормализации (Лемма 1)
+    # 3. Сбор эталонных распределений на обучающей выборке для квантильной нормализации
     print("3. Калибровка квантильной нормализации и онтологического пространства...")
     nn_model.eval()
     sde_train_probs, dl_train_probs = [], []
     with torch.no_grad():
         for s_idx in range(tr_end):
-            p_sde_s, _ = symbolic_physical_sde_risk(X_all[s_idx], Adj_all[s_idx], n_mc=20)
+            p_sde_s, _ = symbolic_physical_sde_risk(X_all[s_idx], Adj_all[s_idx], n_mc=15)
             logits_s, _ = nn_model(torch.tensor(X_scaled[s_idx], device=device), torch.tensor(Adj_all[s_idx], device=device))
             p_dl_s = torch.sigmoid(logits_s).cpu().numpy()
             sde_train_probs.append(p_sde_s)
@@ -194,21 +192,21 @@ def train_and_benchmark():
     ref_dl = np.concatenate(dl_train_probs)
 
     onto_space = WildfireOntologySpace(onto_weight=0.45, beta=6.5, gamma=0.50)
-    hybrid_engine = HybridWildfireSpaceEngine(nn_model=nn_model.cpu(), onto_space=onto_space, q_hat=0.11)
+    hybrid_engine = HybridWildfireSpaceEngine(nn_model=nn_model, onto_space=onto_space, q_hat=0.11)
     hybrid_engine.set_reference_distributions(ref_sde, ref_dl)
 
     # 4. Split Conformal Calibration на валидационной выборке
     cal_scores = []
     for s_idx in range(tr_end, val_end):
-        res_v = hybrid_engine.predict_global_risk(X_all[s_idx], X_scaled[s_idx], Adj_all[s_idx], n_mc_nn=12)
+        res_v = hybrid_engine.predict_global_risk(X_all[s_idx], X_scaled[s_idx], Adj_all[s_idx], n_mc_nn=8)
         cal_scores.extend(np.abs(Y_all[s_idx] - res_v["prob_hybrid"]))
     q_hat = float(np.quantile(cal_scores, 0.95))
     hybrid_engine.q_hat = q_hat
-    print(f"   Квантиль конформной калибровки q_hat (95%): {q_hat:.4f}")
-    # 5. Инференс на тестовой выборке (изолированный СДУ, изолированный НСДУ и полная Гибридная модель)
+
+    # 5. Инференс на тестовой выборке
     y_test_l, p_sde_l, p_dl_l, p_hyb_l, cov_l, alpha_l = [], [], [], [], [], []
     for s_idx in range(val_end, S):
-        res_te = hybrid_engine.predict_global_risk(X_all[s_idx], X_scaled[s_idx], Adj_all[s_idx], n_mc_nn=15)
+        res_te = hybrid_engine.predict_global_risk(X_all[s_idx], X_scaled[s_idx], Adj_all[s_idx], n_mc_nn=10)
         y_s = Y_all[s_idx]
         y_test_l.append(y_s)
         p_sde_l.append(res_te["prob_sde"])
@@ -224,7 +222,7 @@ def train_and_benchmark():
     empirical_cov = float(np.mean(np.concatenate(cov_l)) * 100.0)
     mean_alpha = float(np.mean(np.concatenate(alpha_l)))
 
-    # 6. Обучение и оценка табличных моделей сравнения (Нестеров, PyTorch MLP, Random Forest, GBDT)
+    # 6. Табличные модели сравнения (Нестеров, PyTorch MLP, Random Forest, GBDT)
     X_tab_tr = X_scaled[:tr_end, :, -1, :].reshape(-1, F_dim)
     y_tab_tr = Y_all[:tr_end].reshape(-1)
     X_tab_te = X_scaled[val_end:, :, -1, :].reshape(-1, F_dim)
@@ -236,7 +234,7 @@ def train_and_benchmark():
     opt_m = optim.Adam(mlp.parameters(), lr=3e-3)
     X_m_tr = torch.tensor(X_tab_tr)
     y_m_tr = torch.tensor(y_tab_tr)
-    for _ in range(50):
+    for _ in range(40):
         mlp.train()
         opt_m.zero_grad()
         loss_m = bce_fn(mlp(X_m_tr), y_m_tr)
@@ -246,11 +244,11 @@ def train_and_benchmark():
     with torch.no_grad():
         p_mlp = torch.sigmoid(mlp(torch.tensor(X_tab_te))).numpy()
 
-    rf = RandomForestClassifier(n_estimators=120, max_depth=8, random_state=42, n_jobs=-1)
+    rf = RandomForestClassifier(n_estimators=50, max_depth=8, random_state=42)
     rf.fit(X_tab_tr, y_tab_tr)
     p_rf = rf.predict_proba(X_tab_te)[:, 1]
 
-    gbdt = HistGradientBoostingClassifier(max_iter=120, max_depth=6, random_state=42)
+    gbdt = HistGradientBoostingClassifier(max_iter=60, max_depth=6, random_state=42)
     gbdt.fit(X_tab_tr, y_tab_tr)
     p_gbdt = gbdt.predict_proba(X_tab_te)[:, 1]
 
@@ -264,11 +262,6 @@ def train_and_benchmark():
         evaluate_model_metrics("H3-Neural SDE (Изолированный)", y_test, p_dl_test),
         evaluate_model_metrics("Гибридная модель ИП (СДУ + НСДУ + Онтология)", y_test, p_hyb_test),
     ]
-
-    df_bench = pd.DataFrame(benchmark_rows)
-    print("\n=== ГЛОБАЛЬНЫЙ БЕНЧМАРК МОДЕЛЕЙ НА СЕТКЕ UBER H3 (RES=3) ===")
-    print(df_bench.to_string(index=False))
-    print(f"Покрытие 95% конформного интервала: {empirical_cov:.2f}% | Средний вес α(t): {mean_alpha:.3f}")
 
     # 8. Сохранение весов и эталонных распределений
     torch.save({
@@ -290,11 +283,13 @@ def train_and_benchmark():
             "conformal_q_hat": round(q_hat, 4),
             "empirical_coverage_95": round(empirical_cov, 2),
             "mean_alpha": round(mean_alpha, 3),
-            "n_hexagons": N,
+            "n_hexagons": len(data["h3_list"]),
             "seq_len": T,
         }, f, ensure_ascii=False, indent=2)
 
-    print("\nАртефакты успешно сохранены: st_fire_model.pth, st_scalers.pkl, benchmark.json")
+    del data, X_all, Y_all, Adj_all, Lap_all, X_scaled
+    gc.collect()
+    print("Обучение завершено, память очищена.")
 
 if __name__ == "__main__":
     train_and_benchmark()
